@@ -70,9 +70,9 @@
    one schema source:
      s     base64url of a JSON Schema or envelope { schema, title, description, submitLabel }
      j     the same JSON, URL-encoded instead of base64
-     f     compact field list, e.g.  f=name,email:email,date:date,notes:textarea?
-           (kinds: text email date time datetime tel url number integer boolean textarea;
-            a trailing ? marks the field optional)
+     f     compact field list, e.g.  f=name,email:email?,notes:textarea,priority:low|normal|high?
+           (kinds: text email date time datetime tel url number integer boolean textarea,
+            or a dropdown written as choices separated by |; a trailing ? marks the field optional)
 
  Optional:
    ref     reference such as the call ID, copied into the text
@@ -134,7 +134,9 @@ function compactToSchema(spec) {
   spec.split(",").map(s => s.trim()).filter(Boolean).forEach(item => {
     const optional = item.endsWith("?");
     const [key, kind = "text"] = item.replace(/\?$/, "").split(":");
-    const base = KINDS[kind.toLowerCase()];
+    const base = kind.includes("|")
+      ? { type: "string", enum: kind.split("|").map(s => s.trim()).filter(Boolean) }
+      : KINDS[kind.toLowerCase()];
     if (!base) throw new Error("Unknown field kind: " + kind);
     schema.properties[key] = { ...base, title: key.replace(/_/g, " ").replace(/^./, c => c.toUpperCase()) };
     if (!optional) schema.required.push(key);
@@ -340,7 +342,8 @@ try {
   fail("This link is invalid or damaged.");
 }
 const isSample = def === SAMPLE;
-const tool = params.get("tool") || params.get("toolName") || params.get("tool_name") || (isSample ? "book_meeting" : "");
+const tool = params.get("tool") || params.get("toolName") || params.get("tool_name") ||
+  (isSample ? "book_meeting" : "");
 // An unencoded "+" in a URL decodes to a space, so restore it.
 const rawTo = params.get("to") || "";
 const to = (/^\s/.test(rawTo) ? "+" : "") + rawTo.replace(/[^\d+]/g, "");
