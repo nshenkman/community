@@ -24,9 +24,10 @@
   .check { display:flex; align-items:center; gap:8px; }
   fieldset { border:1px solid var(--line); border-radius:8px; margin: 0 0 14px; padding: 10px 12px; }
   legend { font-weight:600; padding: 0 6px; }
-  button { background: var(--accent); color:#fff; border:0; border-radius:8px; padding:12px 18px;
-           font-size:1rem; cursor:pointer; width:100%; }
+  button, .btn { display:block; text-align:center; text-decoration:none; background: var(--accent); color:#fff;
+           border:0; border-radius:8px; padding:12px 18px; font-size:1rem; cursor:pointer; width:100%; }
   button:disabled { opacity:.6; cursor:default; }
+  .secondary { background:#555; margin-top:8px; }
   .status { margin-top:12px; padding:10px; border-radius:8px; display:none; }
   .status.ok { display:block; background:#e8f5e9; color:#1b5e20; }
   .status.bad { display:block; background:#fdecea; color:var(--err); }
@@ -34,6 +35,9 @@
   .arr-item > * { flex:1; }
   .arr-item button { flex:0 0 auto; width:auto; padding:8px 12px; background:#888; }
   .add { width:auto; background:#555; padding:8px 12px; font-size:.9rem; }
+  #handoff { display:none; margin-top:16px; }
+  #handoff pre { white-space:pre-wrap; word-break:break-word; background:#f6f7f9; border:1px solid var(--line);
+                 border-radius:8px; padding:10px; font-size:.9rem; margin:8px 0 12px; }
 </style>
 </head>
 <body>
@@ -42,53 +46,61 @@
   <p class="desc" id="desc"></p>
   <form id="form" novalidate></form>
   <div class="status" id="status"></div>
+  <section id="handoff">
+    <p>Your messaging app should open with this text ready to send to <strong id="to-label"></strong>.
+       Press send to finish. If it did not open, use the buttons below.</p>
+    <pre id="preview"></pre>
+    <a class="btn" id="sms-link" href="#">Open Messages</a>
+    <button type="button" class="secondary" id="copy">Copy message</button>
+  </section>
 </main>
 
 <script>
-/* ===== CONFIG: set your endpoint here ===== */
-const ENDPOINT = "https://example.com/api/form-submit";
-/* ========================================== */
-
 /*
- URL format:
-   https://yourhost/schema-form.html#s=<base64url(JSON)>&integrationId=<id>&companyId=<id>&toolName=<name>
+ Submitting does NOT post anywhere. It opens the phone's messaging app with a
+ prefilled text to the number in `to`. That number is an Aircall line answered by
+ a messaging AI agent (AIMA), which reads the text and runs the tool.
 
- Required URL params (snake_case also accepted: integration_id, company_id, tool_name):
-   integrationId, companyId, toolName
- These are read from the URL and sent with the submission so your endpoint knows
- which integration / company / tool the form data is for.
+ URL format (fragment or query string):
+   schema-form.html#to=+15551234567&tool=book_meeting&ref=CA123&s=<base64url(JSON)>&p.email=a@b.com
 
- The JSON in "s" is either a plain JSON Schema, or an envelope:
-   { "schema": {...}, "title": "Book a meeting", "description": "...", "submitLabel": "Book" }
+ Required:
+   to      phone number of the messaging agent (E.164, e.g. +15551234567)
+   tool    tool name the agent should run (toolName / tool_name also accepted)
+   one schema source:
+     s     base64url of a JSON Schema or envelope { schema, title, description, submitLabel }
+     j     the same JSON, URL-encoded instead of base64
+     f     compact field list, e.g.  f=name,email:email,date:date,notes:textarea?
+           (kinds: text email date time datetime tel url number integer boolean textarea;
+            a trailing ? marks the field optional)
 
- Pre-fill = put values in "default" on each property.
- Any other fragment params (e.g. sid) are passed through to your endpoint as "meta".
+ Optional:
+   ref     reference such as the call ID, copied into the text
+   p.<key> prefill a field (dotted for nested: p.address.city=Paris); wins over schema defaults
+   title, desc   override the heading and description
 
- Submitted body (POST, JSON):
-   { "integrationId": "...", "companyId": "...", "toolName": "...",
-     "data": {...form values...}, "meta": { "sid": "..." } }
-
- Make a link in JS/Node:
-   const b64 = Buffer.from(JSON.stringify(schema)).toString("base64url");
-   const qs = new URLSearchParams({ integrationId, companyId, toolName, sid: callId });
-   const url = `https://yourhost/schema-form.html#s=${b64}&${qs}`;
+ Text that gets sent (keys are the tool's parameter names):
+   Submit form: book_meeting
+   ref: CA123
+   name: Nikita
+   email: a@b.com
 */
 
 const SAMPLE = {
   title: "Book a meeting",
   description: "Fill in the details below.",
+  submitLabel: "Send by text",
   schema: {
     type: "object",
-    required: ["name", "email", "date", "verification_code"],
+    required: ["name", "email", "date"],
     properties: {
-      name: { type: "string", title: "Full name", default: "Nikita" },
+      name: { type: "string", title: "Full name" },
       email: { type: "string", format: "email", title: "Email" },
       date: { type: "string", format: "date", title: "Meeting date" },
       duration: { type: "integer", title: "Duration (minutes)", enum: [15, 30, 60], default: 30 },
       topic: { type: "string", format: "textarea", title: "Topic" },
       attendees: { type: "array", title: "Attendee emails", items: { type: "string", format: "email" } },
-      send_reminder: { type: "boolean", title: "Send me a reminder", default: true },
-      verification_code: { type: "string", title: "Verification code", description: "The code you received" }
+      send_reminder: { type: "boolean", title: "Send me a reminder", default: true }
     }
   }
 };
@@ -107,9 +119,62 @@ function readParams() {
   return new URLSearchParams(raw);
 }
 
+const KINDS = {
+  text: { type: "string" }, string: { type: "string" },
+  email: { type: "string", format: "email" }, date: { type: "string", format: "date" },
+  time: { type: "string", format: "time" }, datetime: { type: "string", format: "date-time" },
+  tel: { type: "string", format: "tel" }, phone: { type: "string", format: "tel" },
+  url: { type: "string", format: "uri" }, textarea: { type: "string", format: "textarea" },
+  number: { type: "number" }, integer: { type: "integer" }, boolean: { type: "boolean" }
+};
+
+// "name,email:email,notes:textarea?" -> JSON Schema
+function compactToSchema(spec) {
+  const schema = { type: "object", properties: {}, required: [] };
+  spec.split(",").map(s => s.trim()).filter(Boolean).forEach(item => {
+    const optional = item.endsWith("?");
+    const [key, kind = "text"] = item.replace(/\?$/, "").split(":");
+    const base = KINDS[kind.toLowerCase()];
+    if (!base) throw new Error("Unknown field kind: " + kind);
+    schema.properties[key] = { ...base, title: key.replace(/_/g, " ").replace(/^./, c => c.toUpperCase()) };
+    if (!optional) schema.required.push(key);
+  });
+  return schema;
+}
+
+function loadDefinition(params) {
+  if (params.get("s")) return JSON.parse(b64urlToString(params.get("s")));
+  if (params.get("j")) return JSON.parse(params.get("j"));
+  if (params.get("f")) return { schema: compactToSchema(params.get("f")) };
+  return null;
+}
+
+// Apply p.<dotted.key>=value onto schema defaults (in place).
+function applyPrefill(schema, params) {
+  params.forEach((value, k) => {
+    if (!k.startsWith("p.")) return;
+    let node = schema;
+    const path = k.slice(2).split(".");
+    for (let i = 0; i < path.length; i++) {
+      const prop = node.properties && node.properties[path[i]];
+      if (!prop) return;
+      if (i === path.length - 1) prop.default = coerce(prop, value);
+      else node = prop;
+    }
+  });
+}
+
+function coerce(schema, v) {
+  const type = Array.isArray(schema.type) ? schema.type.find(t => t !== "null") : schema.type;
+  if (type === "integer") return parseInt(v, 10);
+  if (type === "number") return parseFloat(v);
+  if (type === "boolean") return /^(true|yes|1|on)$/i.test(v);
+  if (type === "array") return v.split(",").map(s => s.trim()).filter(Boolean);
+  return v;
+}
+
 /* ---------- rendering ---------- */
 const form = document.getElementById("form");
-let rootSchema, rootGetter;
 
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -133,7 +198,7 @@ function build(name, schema, required) {
   const wrap = el("div", { class: "field" });
   const hint = () => schema.description ? el("div", { class: "hint" }, schema.description) : "";
 
-  // oneOf/anyOf of consts -> select
+  // enum, or oneOf/anyOf of consts -> select
   const options = schema.enum
     ? schema.enum.map(v => ({ value: v, label: String(v) }))
     : (schema.oneOf || schema.anyOf || []).filter(o => "const" in o)
@@ -144,11 +209,11 @@ function build(name, schema, required) {
     if (!required || schema.default === undefined) sel.append(el("option", { value: "" }, "— select —"));
     options.forEach((o, i) => {
       const op = el("option", { value: String(i) }, o.label);
-      if (schema.default !== undefined && o.value === schema.default) op.selected = true;
+      if (schema.default !== undefined && String(o.value) === String(schema.default)) op.selected = true;
       sel.append(op);
     });
     wrap.append(labelFor(name, schema, required), sel, hint());
-    return { node: wrap, get: () => sel.value === "" ? undefined : options[+sel.value].value, input: sel };
+    return { node: wrap, get: () => sel.value === "" ? undefined : options[+sel.value].value };
   }
 
   if (type === "boolean") {
@@ -156,13 +221,13 @@ function build(name, schema, required) {
     cb.checked = !!schema.default;
     const row = el("label", { class: "check" }, cb, schema.title || name);
     wrap.append(row, hint());
-    return { node: wrap, get: () => cb.checked, input: cb };
+    return { node: wrap, get: () => cb.checked };
   }
 
   if (type === "object") {
     const fs = el("fieldset", {}, el("legend", {}, schema.title || name));
     const g = buildObject(schema, fs);
-    return { node: fs, get: g };
+    return { node: fs, get: () => { const o = g(); return Object.keys(o).length ? o : undefined; } };
   }
 
   if (type === "array") {
@@ -185,7 +250,7 @@ function build(name, schema, required) {
     return { node: wrap, get: () => {
       const vals = rows.map(r => r.get()).filter(v => v !== undefined);
       return vals.length ? vals : undefined;
-    }, input: null };
+    } };
   }
 
   // string / number / integer
@@ -205,8 +270,8 @@ function build(name, schema, required) {
     if (schema.default !== undefined) input.value = schema.default;
   }
   wrap.append(labelFor(name, schema, required), input, hint());
-  return { node: wrap, input, get: () => {
-    const v = input.value;
+  return { node: wrap, get: () => {
+    const v = input.value.trim();
     if (v === "") return undefined;
     if (type === "integer") return parseInt(v, 10);
     if (type === "number") return parseFloat(v);
@@ -232,71 +297,97 @@ function buildObject(schema, container) {
   };
 }
 
+/* ---------- text message ---------- */
+function flatten(obj, prefix = "", lines = []) {
+  for (const [k, v] of Object.entries(obj)) {
+    const key = prefix ? prefix + "." + k : k;
+    if (Array.isArray(v)) {
+      if (v.some(x => x && typeof x === "object")) v.forEach((x, i) => flatten(x, `${key}[${i}]`, lines));
+      else lines.push(`${key}: ${v.join(", ")}`);
+    } else if (v && typeof v === "object") flatten(v, key, lines);
+    else if (typeof v === "boolean") lines.push(`${key}: ${v ? "yes" : "no"}`);
+    else lines.push(`${key}: ${String(v).replace(/\s*\n\s*/g, " / ")}`);
+  }
+  return lines;
+}
+
+function buildMessage(tool, ref, data) {
+  const lines = [`Submit form: ${tool}`];
+  if (ref) lines.push(`ref: ${ref}`);
+  return flatten(data, "", lines).join("\n");
+}
+
+function smsHref(to, body) {
+  // iOS wants "&body=", Android wants "?body=".
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  return `sms:${to}${ios ? "&" : "?"}body=${encodeURIComponent(body)}`;
+}
+
 /* ---------- boot ---------- */
+const statusEl = document.getElementById("status");
+function fail(msg) {
+  statusEl.className = "status bad";
+  statusEl.textContent = msg;
+  throw new Error(msg);
+}
+
 const params = readParams();
 let def;
 try {
-  def = params.get("s") ? JSON.parse(b64urlToString(params.get("s"))) : SAMPLE;
+  def = loadDefinition(params) || SAMPLE;
 } catch (e) {
-  document.getElementById("status").className = "status bad";
-  document.getElementById("status").textContent = "This link is invalid or damaged.";
-  throw e;
+  fail("This link is invalid or damaged.");
 }
-const ids = {
-  integrationId: params.get("integrationId") || params.get("integration_id"),
-  companyId: params.get("companyId") || params.get("company_id"),
-  toolName: params.get("toolName") || params.get("tool_name")
-};
-if (params.get("s") && (!ids.integrationId || !ids.companyId || !ids.toolName)) {
-  const st = document.getElementById("status");
-  st.className = "status bad";
-  st.textContent = "This link is missing required identifiers (integrationId, companyId, toolName).";
-  throw new Error("missing identifiers");
-}
-rootSchema = def.schema || def;
-document.getElementById("title").textContent = def.title || rootSchema.title || "Form";
-document.getElementById("desc").textContent = def.description || rootSchema.description || "";
-document.title = def.title || rootSchema.title || "Form";
+const isSample = def === SAMPLE;
+const tool = params.get("tool") || params.get("toolName") || params.get("tool_name") || (isSample ? "book_meeting" : "");
+// An unencoded "+" in a URL decodes to a space, so restore it.
+const rawTo = params.get("to") || "";
+const to = (/^\s/.test(rawTo) ? "+" : "") + rawTo.replace(/[^\d+]/g, "");
+const ref = params.get("ref") || params.get("sid") || "";
+if (!tool) fail("This link is missing the tool name (tool).");
+if (!/^\+?\d{6,15}$/.test(to) && !isSample) fail("This link is missing a valid phone number (to).");
 
-rootGetter = buildObject(rootSchema, form);
-const submit = el("button", { type: "submit" }, def.submitLabel || "Submit");
+const rootSchema = def.schema || def;
+applyPrefill(rootSchema, params);
+const title = params.get("title") || def.title || rootSchema.title || "Form";
+document.getElementById("title").textContent = title;
+document.getElementById("desc").textContent = params.get("desc") || def.description || rootSchema.description || "";
+document.title = title;
+
+const rootGetter = buildObject(rootSchema, form);
+const submit = el("button", { type: "submit" }, def.submitLabel || "Send by text");
 form.append(submit);
 
-form.addEventListener("submit", async (ev) => {
+form.addEventListener("submit", (ev) => {
   ev.preventDefault();
-  const status = document.getElementById("status");
-  status.className = "status"; status.style.display = "none";
-
+  statusEl.className = "status";
   if (!form.checkValidity()) { form.reportValidity(); return; }
+  if (!to) fail("No phone number in this link, so the text cannot be prepared.");
 
-  const meta = {};
-  const reserved = new Set(["s", "integrationId", "integration_id", "companyId", "company_id", "toolName", "tool_name"]);
-  params.forEach((v, k) => { if (!reserved.has(k)) meta[k] = v; });
-  const body = {
-    integrationId: ids.integrationId,
-    companyId: ids.companyId,
-    toolName: ids.toolName,
-    data: rootGetter(),
-    meta
-  };
+  const body = buildMessage(tool, ref, rootGetter());
+  const href = smsHref(to, body);
+  document.getElementById("preview").textContent = body;
+  document.getElementById("to-label").textContent = to;
+  document.getElementById("sms-link").href = href;
+  document.getElementById("handoff").style.display = "block";
+  submit.textContent = "Prepare the text again";
 
-  submit.disabled = true;
-  try {
-    const res = await fetch(ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    if (!res.ok) throw new Error("Server responded " + res.status);
-    status.className = "status ok";
-    status.textContent = "Submitted. You can close this page.";
-    form.querySelectorAll("input,select,textarea,button").forEach(x => x.disabled = true);
-  } catch (e) {
-    status.className = "status bad";
-    status.textContent = "Couldn't submit: " + e.message;
-    submit.disabled = false;
-  }
+  // Synchronous navigation keeps the user gesture, so mobile browsers open the app.
+  window.location.href = href;
 });
+
+document.getElementById("copy").onclick = async () => {
+  const text = document.getElementById("preview").textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    statusEl.className = "status ok";
+    statusEl.textContent = `Copied. Paste it in a text to ${to}.`;
+  } catch {
+    statusEl.className = "status bad";
+    statusEl.textContent = "Copy failed. Select the text above and copy it by hand.";
+  }
+};
 </script>
 </body>
 </html>
